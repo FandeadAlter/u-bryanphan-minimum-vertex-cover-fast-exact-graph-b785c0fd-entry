@@ -1,3 +1,4 @@
+# Exact minimum vertex cover: N - alpha(G), bitmask branch and bound.
 import os
 
 
