@@ -1,299 +1,188 @@
-# Exact minimum vertex cover: N - alpha(G), bitmask branch and bound.
+# Minimum vertex cover = N - alpha(G). Exact bitmask solver:
+# reductions (isolated/leaf/degree-2 fold), components, bipartite
+# components via matching (Konig), other cores via maximum clique
+# on the complement with a greedy coloring bound (Tomita style).
 import os
 
 
-def bipartite_alpha(adj, left, right):
-    """Maximum independent set size in a bipartite component."""
-    count = (left | right).bit_count()
+def matching_alpha(adj, left, right):
+    total = (left | right).bit_count()
     if left.bit_count() > right.bit_count():
         left, right = right, left
-
-    mate = [-1] * len(adj)
-    seen = 0
+    mate = {}
+    seen = [0]
 
     def augment(v):
-        nonlocal seen
-        choices = adj[v] & right & ~seen
-        while choices:
-            bit = choices & -choices
-            seen |= bit
+        cand = adj[v] & right & ~seen[0]
+        while cand:
+            bit = cand & -cand
+            seen[0] |= bit
             u = bit.bit_length() - 1
-            old = mate[u]
-            if old < 0 or augment(old):
+            if u not in mate or augment(mate[u]):
                 mate[u] = v
                 return True
-            choices &= ~seen
+            cand &= ~seen[0]
         return False
 
-    matching = 0
-    while left:
-        bit = left & -left
-        left ^= bit
-        seen = 0
-        if augment(bit.bit_length() - 1):
-            matching += 1
-    return count - matching
-
-
-def anticomponent(adj, mask):
-    """One connected component of the complement induced by mask."""
-    reached = pending = mask & -mask
-    while pending:
-        bit = pending & -pending
-        pending ^= bit
-        fresh = mask & ~(reached | adj[bit.bit_length() - 1])
-        reached |= fresh
-        pending |= fresh
-    return reached
-
-
-def clique_alpha(adj, mask):
-    """Maximum independent set via maximum clique in the complement."""
-    vertices = []
-    scan = mask
+    matched = 0
+    scan = left
     while scan:
         bit = scan & -scan
         scan ^= bit
-        vertices.append(bit.bit_length() - 1)
+        seen[0] = 0
+        if augment(bit.bit_length() - 1):
+            matched += 1
+    return total - matched
 
-    # Low bits have high degree in the complement.
-    vertices.sort(key=lambda v: (adj[v] & mask).bit_count())
-    n = len(vertices)
-    full = (1 << n) - 1
-    position = [0] * len(adj)
-    for i, v in enumerate(vertices):
-        position[v] = 1 << i
 
-    dense = sum((adj[v] & mask).bit_count() for v in vertices) > n * (n - 1) // 2
-    original = [0] * n
-    complement = [0] * n
-    for i, v in enumerate(vertices):
-        if dense:
-            scan = mask & ~(adj[v] | (1 << v))
-        else:
-            scan = adj[v] & mask
-        row = 0
-        while scan:
-            bit = scan & -scan
-            scan ^= bit
-            row |= position[bit.bit_length() - 1]
-        if dense:
-            complement[i] = row
-            original[i] = full ^ (1 << i) ^ row
-        else:
-            original[i] = row
-            complement[i] = full ^ (1 << i) ^ row
-
-    # Greedy lower bounds with opposite tie-breaking orders.
-    best = 0
-    for reverse in (False, True):
-        remaining = full
-        size = 0
-        while remaining:
-            scan = remaining
-            minimum = n + 1
-            chosen = 0
-            while scan:
-                if reverse:
-                    v = scan.bit_length() - 1
-                    bit = 1 << v
-                else:
-                    bit = scan & -scan
-                    v = bit.bit_length() - 1
-                scan ^= bit
-                degree = (original[v] & remaining).bit_count()
-                if degree < minimum:
-                    minimum = degree
-                    chosen = v
-                    if degree == 0:
-                        break
-            remaining &= ~(original[chosen] | (1 << chosen))
+def clique_size(comp, verts):
+    # comp: complement adjacency rows indexed by position in verts.
+    n = len(verts)
+    best = [0]
+    # greedy clique lower bound, several starts
+    order = sorted(range(n), key=lambda i: -comp[i].bit_count())
+    for s in order[:12]:
+        size, cand = 1, comp[s]
+        while cand:
+            v = (cand & -cand).bit_length() - 1
             size += 1
-        if size > best:
-            best = size
+            cand &= comp[v]
+        if size > best[0]:
+            best[0] = size
 
-    def expand(candidates, size):
-        nonlocal best
-        if size + candidates.bit_count() <= best:
-            return
-
-        # Independent color classes in the complement are cliques
-        # in the original graph. Each prefix uses at most its color.
-        remaining = candidates
+    def color_sort(cand):
+        # greedy coloring of complement; returns (verts, bounds)
+        verts_out, bounds = [], []
         color = 0
-        threshold = best - size
-        order = []
-        bounds = []
-        while remaining:
+        rest = cand
+        while rest:
             color += 1
-            available = remaining
-            if color <= threshold:
-                # These vertices remain available to descendants,
-                # but cannot themselves start an improving branch.
-                while available:
-                    bit = available & -available
-                    remaining ^= bit
-                    available &= original[bit.bit_length() - 1]
-            else:
-                while available:
-                    bit = available & -available
-                    v = bit.bit_length() - 1
-                    remaining ^= bit
-                    available &= original[v]
-                    order.append(v)
-                    bounds.append(color)
+            avail = rest
+            while avail:
+                bit = avail & -avail
+                v = bit.bit_length() - 1
+                rest ^= bit
+                avail &= ~bit & ~comp[v]
+                verts_out.append(v)
+                bounds.append(color)
+        return verts_out, bounds
 
-        for i in range(len(order) - 1, -1, -1):
-            if size + bounds[i] <= best:
+    def expand(cand, size):
+        verts_out, bounds = color_sort(cand)
+        for i in range(len(verts_out) - 1, -1, -1):
+            if size + bounds[i] <= best[0]:
                 return
-            v = order[i]
-            following = candidates & complement[v]
-            if following:
-                expand(following, size + 1)
-            elif size + 1 > best:
-                best = size + 1
-            candidates ^= 1 << v
+            v = verts_out[i]
+            new = cand & comp[v]
+            if new:
+                expand(new, size + 1)
+            elif size + 1 > best[0]:
+                best[0] = size + 1
+            cand ^= 1 << v
 
-    expand(full, 0)
-    return best
+    expand((1 << n) - 1, 0)
+    return best[0]
 
 
-def independent(adj, mask):
-    """Exact independence number; reductions may modify adj within mask."""
+def alpha(adj, mask):
     gain = 0
-
-    while mask:
+    # reductions
+    while True:
+        target = None
         scan = mask
         while scan:
             bit = scan & -scan
             scan ^= bit
             v = bit.bit_length() - 1
-            neighbors = adj[v] & mask
-            degree = neighbors.bit_count()
-            if degree > 2:
-                continue
-
-            gain += 1
-            if degree < 2:
-                # Select an isolated vertex or a leaf.
-                mask &= ~(bit | neighbors)
-            else:
-                a = neighbors & -neighbors
-                b = neighbors ^ a
-                u = a.bit_length() - 1
-                w = b.bit_length() - 1
-                if adj[u] & b:
-                    # A degree-2 simplicial vertex can be selected.
-                    mask &= ~(bit | neighbors)
-                else:
-                    # Fold {u, v, w} into v. The new vertex represents
-                    # selecting both u and w; alpha decreases by one.
-                    mask &= ~neighbors
-                    merged = (adj[u] | adj[w]) & mask & ~bit
-                    adj[v] = merged
-                    update = merged
-                    while update:
-                        other = update & -update
-                        update ^= other
-                        adj[other.bit_length() - 1] |= bit
+            if (adj[v] & mask).bit_count() <= 2:
+                target = (v, bit)
+                break
+        if target is None:
             break
+        v, bit = target
+        nb = adj[v] & mask
+        gain += 1
+        if nb.bit_count() < 2:
+            mask &= ~(bit | nb)
         else:
-            break
-
+            a = nb & -nb
+            b = nb ^ a
+            u, w = a.bit_length() - 1, b.bit_length() - 1
+            if adj[u] & b:
+                mask &= ~(bit | nb)
+            else:
+                mask &= ~nb
+                merged = (adj[u] | adj[w]) & mask & ~bit
+                adj[v] = merged
+                upd = merged
+                while upd:
+                    ob = upd & -upd
+                    upd ^= ob
+                    adj[ob.bit_length() - 1] |= bit
     if not mask:
         return gain
-
-    remaining = mask
     result = gain
-    while remaining:
-        seed = remaining & -remaining
-        remaining ^= seed
-        left = pending = seed
-        right = 0
+    rest = mask
+    while rest:
+        seed = rest & -rest
+        rest ^= seed
+        left, right, pending = seed, 0, seed
         bipartite = True
-
-        # Discover an original component and attempt to two-color it.
         while pending:
             bit = pending & -pending
             pending ^= bit
-            neighbors = adj[bit.bit_length() - 1] & mask
-            fresh = neighbors & remaining
+            nb = adj[bit.bit_length() - 1] & mask
+            fresh = nb & rest
             if bit & left:
-                if neighbors & left:
+                if nb & left:
                     bipartite = False
                 right |= fresh
             else:
-                if neighbors & right:
+                if nb & right:
                     bipartite = False
                 left |= fresh
-            remaining ^= fresh
+            rest ^= fresh
             pending |= fresh
-
-        component = left | right
+        comp_mask = left | right
         if bipartite:
-            result += bipartite_alpha(adj, left, right)
-            continue
-
-        part = anticomponent(adj, component)
-        if part == component:
-            result += clique_alpha(adj, component)
-            continue
-
-        # Across complement components every original edge is present,
-        # so an independent set belongs entirely to one component.
-        largest = independent(adj, part)
-        rest = component ^ part
-        while rest:
-            part = anticomponent(adj, rest)
-            rest ^= part
-            if part.bit_count() > largest:
-                value = independent(adj, part)
-                if value > largest:
-                    largest = value
-        result += largest
-
+            result += matching_alpha(adj, left, right)
+        else:
+            verts = []
+            scan = comp_mask
+            while scan:
+                bit = scan & -scan
+                scan ^= bit
+                verts.append(bit.bit_length() - 1)
+            pos = {v: i for i, v in enumerate(verts)}
+            rows = []
+            for v in verts:
+                row = comp_mask & ~(adj[v] | (1 << v))
+                crow = 0
+                while row:
+                    bit = row & -row
+                    row ^= bit
+                    crow |= 1 << pos[bit.bit_length() - 1]
+                rows.append(crow)
+            result += clique_size(rows, verts)
     return result
 
 
 def main():
-    filename = os.listdir('/input')[0]
-    with open('/input/' + filename, 'rb') as source:
-        numbers = map(int, source.read().split())
-
-    answers = []
-    for _ in range(next(numbers)):
-        n = next(numbers)
-        m = next(numbers)
-        if m == 0:
-            answers.append('0')
-            continue
-
-        # Direct labels support either 0..n-1 or 1..n. If zero never
-        # occurs, choosing the latter only relocates an isolated vertex.
-        adj = [0] * (n + 1)
+    name = os.listdir('/input')[0]
+    with open('/input/' + name, 'rb') as f:
+        nums = iter(map(int, f.read().split()))
+    out = []
+    for _ in range(next(nums)):
+        n, m = next(nums), next(nums)
+        adj = [0] * n
         for _ in range(m):
-            u = next(numbers)
-            v = next(numbers)
-            adj[u] |= 1 << v
-            adj[v] |= 1 << u
-
-        if adj[0]:
-            mask = (1 << n) - 1
-        else:
-            mask = ((1 << n) - 1) << 1
-
-        # Also handle self-loops: their vertices must be in the cover.
-        scan = mask
-        while scan:
-            bit = scan & -scan
-            scan ^= bit
-            if adj[bit.bit_length() - 1] & bit:
-                mask ^= bit
-
-        answers.append(str(n - independent(adj, mask)))
-
-    with open('/output/' + filename[:-3] + '.out', 'w') as destination:
-        destination.write('\n'.join(answers) + '\n')
+            u, v = next(nums), next(nums)
+            if u != v:
+                adj[u] |= 1 << v
+                adj[v] |= 1 << u
+        out.append(str(n - alpha(adj, (1 << n) - 1)) if n else '0')
+    with open('/output/' + name[:-3] + '.out', 'w') as f:
+        f.write('\n'.join(out) + '\n')
 
 
 if __name__ == '__main__':
